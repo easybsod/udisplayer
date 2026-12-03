@@ -14,10 +14,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import Channel, Settings
+from .resources import process_sample
 
 LOG = logging.getLogger("udisplayer")
 
+SOURCE_IO_ERRORS = re.compile(
+    r"error during demuxing|(?:\[in#\d+[^\]]*\]|\[mpegts[^\]]*\]).*input/output error|\binput/output error\b.*(?:input|demux)", re.I,
+)
 SOURCE_EVENT_PATTERNS = (
+    ("input_io", SOURCE_IO_ERRORS),
     ("timeout", re.compile(r"tim(?:e|ed) ?out|i/o timeout|rw_timeout", re.I)),
     ("connection", re.compile(r"connection (?:reset|refused|closed)|broken pipe|end of file", re.I)),
     # Explicit continuity and timestamp anomalies outrank generic corruption.
@@ -43,10 +48,12 @@ SOURCE_TERMINAL_ERRORS = re.compile(
     r"tim(?:e|ed) ?out|connection (?:reset|refused|closed)|broken pipe|"
     r"http error (?:4\d\d|5\d\d)|server returned (?:4\d\d|5\d\d)|"
     r"name or service not known|temporary failure in name resolution|"
-    r"network is unreachable|no route to host", re.I,
+    r"network is unreachable|no route to host|error during demuxing", re.I,
 )
 HARDWARE_ERRORS = re.compile(
-    r"vaapi|va-api|libva|hwupload|hwdownload|hardware device|"
+    r"(?:vaapi|va-api|libva|hardware device|hwupload|hwdownload).*"
+    r"(?:failed|failure|error|unsupported|invalid|unable)|"
+    r"(?:failed|unable|error).*?(?:vaapi|va-api|libva|hardware device|hwupload|hwdownload)|"
     r"failed to create (?:a )?device|no hw frames", re.I,
 )
 
@@ -95,8 +102,9 @@ def backend_candidates(settings: Settings, channel: Channel | None = None) -> tu
 
 
 class StreamError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, reason: str = "unspecified"):
         self.status = status
+        self.reason = reason
         super().__init__(message)
 
 
@@ -242,7 +250,7 @@ class Stream:
     last_request: float
     sessions: dict[str, float] = field(default_factory=dict)
     anonymous_last_request: float | None = None
-    errors: deque = field(default_factory=lambda: deque(maxlen=12))
+    errors: deque = field(default_factory=lambda: deque(maxlen=64))
     source_events: Counter = field(default_factory=Counter)
     debug_last_summary: float = 0
     backends: tuple[str, ...] = (SOFTWARE,)
@@ -255,6 +263,12 @@ class Stream:
     error_reader: threading.Thread | None = None
     gpu_scale_disabled: bool = False
     gpu_vpp_disabled: bool = False
+    source_retries: int = 0
+    lifetime_started: float | None = None
+    resource_at: float = 0.0
+    resource_sample: dict | None = None
+    source_reported: Counter = field(default_factory=Counter)
+    old_segments_checked: float = 0.0
 
 
 class StreamManager:
@@ -286,7 +300,7 @@ class StreamManager:
                 with stream.error_lock:
                     if stream.process is process:
                         stream.errors.append(cleaned)
-                        if self.settings.debug and category:
+                        if category:
                             stream.source_events[category] += 1
                 if self.settings.debug and category:
                     LOG.debug(
@@ -364,6 +378,48 @@ class StreamManager:
             stream.backends[stream.backend_index],
         )
 
+    def _debug_resources_locked(self, cid: int, stream: Stream, now: float):
+        if not self.settings.debug or now - stream.resource_at < 30:
+            return
+        previous = stream.resource_sample
+        elapsed = now - stream.resource_at
+        current = process_sample(stream.process.pid)
+        stream.resource_at = now
+        stream.resource_sample = current
+        cpu = None
+        gpu = None
+        if previous and current and elapsed > 0:
+            cpu = round(max(0, current["cpu_s"] - previous["cpu_s"]) / elapsed * 100, 2)
+            if current["gpu_ns"] is not None and previous["gpu_ns"] is not None:
+                gpu = {k: round((v - previous["gpu_ns"][k]) / (elapsed * 1e9) * 100, 2)
+                       for k, v in current["gpu_ns"].items()
+                       if k in previous["gpu_ns"] and v >= previous["gpu_ns"][k]}
+        with stream.error_lock:
+            totals = stream.source_events.copy()
+        delta = totals - stream.source_reported
+        stream.source_reported = totals
+        LOG.debug("stream_resources channel=%s pid=%s backend=%s cpu_pct=%s rss_kib=%s gpu_engine_pct=%s source_delta=%s source_total=%s",
+                  cid, stream.process.pid, stream.backends[stream.backend_index], cpu,
+                  current["rss_kib"] if current else None, gpu, dict(delta), dict(totals))
+
+    def _prune_old_segments_locked(self, stream: Stream, now: float):
+        # FFmpeg only deletes segments it knows about. After a restart, retain
+        # old-generation segments for at least the normal 60-second file
+        # window, then remove orphan files not listed in the fresh playlist.
+        if not stream.ready_after or now - stream.old_segments_checked < 30:
+            return
+        stream.old_segments_checked = now
+        if not self._ready(stream):
+            return
+        try:
+            listed = set((stream.directory / "index.m3u8").read_text().splitlines())
+            cutoff = min(stream.ready_after, time.time() - 60)
+            for path in stream.directory.glob("segment_*.ts"):
+                if path.name not in listed and path.stat().st_mtime < cutoff:
+                    path.unlink(missing_ok=True)
+        except (OSError, UnicodeError):
+            pass
+
     def _stop_locked(self, cid: int, reason: str):
         stream = self.streams.pop(cid, None)
         if not stream:
@@ -383,7 +439,7 @@ class StreamManager:
         if self.settings.debug:
             LOG.debug(
                 "stream_summary channel=%s reason=%s uptime_s=%.1f sessions=%d source_events=%s",
-                cid, reason, max(0, time.monotonic() - stream.started),
+                cid, reason, max(0, time.monotonic() - (stream.lifetime_started if stream.lifetime_started is not None else stream.started)),
                 len(stream.sessions), dict(stream.source_events),
             )
         if reason in ("failed", "stalled", "startup_timeout"):
@@ -408,6 +464,7 @@ class StreamManager:
             # Opt in for this AVS2 channel's decoder process only. The
             # patched libdavs2 still verifies bit depth, fps and RPS safety.
             environment["UDISPLAYER_AVS2_SKIP_NONREF"] = "1"
+        ready_after = time.time() if discontinuity else 0.0
         process = subprocess.Popen(
             ffmpeg_command(self.settings, stream.channel, stream.directory,
                            backend=backend, start_number=stream.start_number,
@@ -422,7 +479,11 @@ class StreamManager:
         )
         stream.process = process
         stream.started = time.monotonic()
-        stream.ready_after = time.time() if discontinuity else 0.0
+        if stream.lifetime_started is None:
+            stream.lifetime_started = stream.started
+        stream.resource_at = 0.0
+        stream.resource_sample = None
+        stream.ready_after = ready_after
         with stream.error_lock:
             stream.errors.clear()
         reader = threading.Thread(target=self._read_errors, args=(stream, process), daemon=True)
@@ -446,20 +507,50 @@ class StreamManager:
             stream.error_reader.join(timeout=0.5)
         with stream.error_lock:
             messages = tuple(stream.errors)
-        # A dead source is not a reason to permanently downgrade the encoder.
-        # Let the existing bounded cooldown retry the preferred profile once
-        # the source has recovered.
-        if reason == "exit" and any(SOURCE_TERMINAL_ERRORS.search(line) for line in messages) \
-                and not any(HARDWARE_ERRORS.search(line) for line in messages):
-            return False
         old = stream.backends[stream.backend_index]
         decoding = old in (HW_DECODE_HW_ENCODE, HW_DECODE_SW_ENCODE)
         encoding = old in (HW_DECODE_HW_ENCODE, SW_DECODE_HW_ENCODE)
-        if not (decoding or encoding):
-            return False
         errors = "\n".join(messages)
         decoder_issue = bool(DECODE_ERRORS.search(errors))
         encoder_issue = bool(ENCODE_ERRORS.search(errors))
+        # Input failure is independent of the selected acceleration backend.
+        # Downstream EOF/encoder teardown often mentions VA-API but is not
+        # evidence of a hardware failure. Explicit source I/O wins.
+        terminal_input = any(SOURCE_IO_ERRORS.search(line) or
+                             SOURCE_TERMINAL_ERRORS.search(line) for line in messages)
+        damaged_input = any(classify_source_event(line) in
+                            ("corrupt", "pes", "continuity", "decoder_syntax")
+                            for line in messages)
+        hardware_evidence = bool(HARDWARE_ERRORS.search(errors))
+        stage_fault = bool(decoder_issue or encoder_issue or
+                           VPP_ERRORS.search(errors) or hardware_evidence)
+        source_fault = terminal_input or (damaged_input and not hardware_evidence)
+        # A healthy run replenishes the retry budget; repeated short failures
+        # are bounded even on a software-only channel.
+        if source_fault or not stage_fault:
+            if stream.source_retries >= 2:
+                LOG.warning("source_retry_exhausted channel=%s backend=%s reason=%s attempts=%s",
+                            cid, old, reason, stream.source_retries)
+                return False
+            stream.source_retries += 1
+            if stream.process.poll() is None:
+                stream.process.terminate()
+                try:
+                    stream.process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    stream.process.kill()
+                    stream.process.wait(timeout=3)
+            try:
+                self._launch(stream, discontinuity=True)
+            except OSError as exc:
+                LOG.warning("source_retry_failed channel=%s error=%s", cid, type(exc).__name__)
+                return False
+            LOG.warning("source_retry channel=%s backend=%s reason=%s classification=%s attempt=%s last_error=%s",
+                        cid, old, reason, "source" if source_fault else "unknown",
+                        stream.source_retries, messages[-1] if messages else "none")
+            return True
+        if not (decoding or encoding):
+            return False
         # GPU VPP is independent of both codec engines. A filter negotiation
         # error is frequently followed by a misleading encoder EOF error;
         # avoid downgrading the encoder until the CPU-filter retry is tested.
@@ -556,7 +647,7 @@ class StreamManager:
         """Renew a Web lease without starting or recovering any FFmpeg process."""
         with self.lock:
             if self.closed.is_set():
-                raise StreamError(503, "服務正在停止")
+                raise StreamError(503, "服務正在停止", "shutdown")
             if cid not in self.channels or not session.startswith("web-"):
                 raise StreamError(404, "Not found")
             now = time.monotonic()
@@ -564,7 +655,7 @@ class StreamManager:
             if self.released_sessions.get(key, 0) > now:
                 raise StreamError(410, "串流已釋放")
             if key not in self.web_heartbeats and len(self.web_heartbeats) >= 4096:
-                raise StreamError(503, "Web 工作階段已達上限")
+                raise StreamError(503, "Web 工作階段已達上限", "web_session_capacity")
             self.web_heartbeats[key] = now
             stream = self.streams.get(cid)
             if stream is not None and session in stream.sessions:
@@ -589,7 +680,7 @@ class StreamManager:
 
     def _ensure_locked(self, cid: int, session: str | None = None) -> Stream:
         if self.closed.is_set():
-            raise StreamError(503, "服務正在停止")
+            raise StreamError(503, "服務正在停止", "shutdown")
         channel = self.channels.get(cid)
         if not channel:
             raise StreamError(404, "頻道不存在")
@@ -606,9 +697,15 @@ class StreamManager:
             self._touch_locked(stream, session, now)
             return stream
         if self.cooldowns.get(cid, (0, 0))[0] > now:
-            raise StreamError(503, "串流正在恢復，請稍候")
+            raise StreamError(503, "串流正在恢復，請稍候", "source_cooldown")
         if len(self.streams) >= self.settings.max_streams:
-            raise StreamError(503, "目前觀看中的頻道已達上限，請稍候")
+            for old_cid, old_stream in list(self.streams.items()):
+                if not self._has_viewers_locked(old_stream, now):
+                    self._stop_locked(old_cid, "capacity_idle")
+                    if len(self.streams) < self.settings.max_streams:
+                        break
+        if len(self.streams) >= self.settings.max_streams:
+            raise StreamError(503, "目前觀看中的頻道已達上限，請稍候", "stream_capacity")
         token = uuid.uuid4().hex
         directory = self.root / token
         directory.mkdir(parents=True, exist_ok=False)
@@ -645,13 +742,38 @@ class StreamManager:
         return ("\n".join(rows) + "\n").encode()
 
     def playlist(self, cid: int, session: str | None = None) -> bytes:
-        with self.lock:
-            stream = self._ensure_locked(cid, session)
+        # Briefly wait for a naturally expiring lease without holding the
+        # manager lock. Never evict a still-valid anonymous or Web viewer.
+        wait_started = time.monotonic()
+        wait_deadline = wait_started + min(8, self.settings.idle_timeout)
+        waited = False
+        while True:
+            with self.lock:
+                try:
+                    stream = self._ensure_locked(cid, session)
+                    break
+                except StreamError as exc:
+                    now = time.monotonic()
+                    if exc.reason != "stream_capacity" or now >= wait_deadline:
+                        raise
+                    expiries = [
+                        s.last_request + self.settings.idle_timeout
+                        for s in self.streams.values()
+                    ]
+                    if not expiries or min(expiries) > wait_deadline:
+                        raise
+                    if not waited:
+                        LOG.debug("capacity_wait channel=%s active=%s", cid, len(self.streams))
+                    waited = True
+            self.closed.wait(0.15)
+        if waited:
+            LOG.debug("capacity_admitted channel=%s wait_ms=%d", cid,
+                      int((time.monotonic() - wait_started) * 1000))
         deadline = time.monotonic() + self.settings.startup_timeout
         while not self.closed.is_set():
             with self.lock:
                 if self.streams.get(cid) is not stream:
-                    raise StreamError(503, "串流已重新啟動，請稍候")
+                    raise StreamError(503, "串流已重新啟動，請稍候", "stream_replaced")
                 now = time.monotonic()
                 if session is not None and self.released_sessions.get((cid, session), 0) > now:
                     raise StreamError(410, "串流已釋放")
@@ -673,7 +795,7 @@ class StreamManager:
                     self._stop_locked(cid, "startup_timeout")
                     raise StreamError(504, "串流啟動逾時，請確認來源是否可用")
             self.closed.wait(0.15)
-        raise StreamError(503, "服務正在停止")
+        raise StreamError(503, "服務正在停止", "shutdown")
 
     def open_resource(self, cid: int, token: str, filename: str, session: str | None = None):
         with self.lock:
@@ -684,13 +806,17 @@ class StreamManager:
             stream = self.streams.get(cid)
             if not stream or stream.token != token:
                 raise StreamError(410, "串流已過期，請重新取得播放清單")
+            # Already-produced segments remain readable during recovery.
+            # A segment request must not bypass the common recovery policy.
             if stream.process.poll() is not None:
-                self._stop_locked(cid, "failed")
-                raise StreamError(503, "串流正在恢復")
+                self._touch_locked(stream, session)
+                if not self._recover_locked(cid, stream, "exit"):
+                    self._stop_locked(cid, "failed")
+                    raise StreamError(503, "串流正在恢復", "source_cooldown")
             try:
                 file = (stream.directory / filename).open("rb")
             except FileNotFoundError as exc:
-                raise StreamError(404, "分段已過期或尚未完成") from exc
+                raise StreamError(404, "分段已過期或尚未完成", "segment_missing") from exc
             self._touch_locked(stream, session)
             return file
 
@@ -724,6 +850,8 @@ class StreamManager:
                         self.web_heartbeats.pop(key, None)
                 for cid, stream in list(self.streams.items()):
                     self._debug_hls_locked(cid, stream, now)
+                    self._debug_resources_locked(cid, stream, now)
+                    self._prune_old_segments_locked(stream, now)
                     if not self._has_viewers_locked(stream, now):
                         self._stop_locked(cid, "idle")
                     elif stream.process.poll() is not None:
@@ -735,13 +863,14 @@ class StreamManager:
                             latest = playlist.stat().st_mtime
                         except FileNotFoundError:
                             latest = 0
-                        if not latest:
+                        if not latest or latest < stream.ready_after:
                             if not self._recover_locked(cid, stream, "startup_timeout"):
                                 self._stop_locked(cid, "startup_timeout")
                         elif time.time() - latest > 20:
                             if not self._recover_locked(cid, stream, "stalled"):
                                 self._stop_locked(cid, "stalled")
                         elif now - stream.started > 60:
+                            stream.source_retries = 0
                             self.cooldowns.pop(cid, None)
 
     def close(self):

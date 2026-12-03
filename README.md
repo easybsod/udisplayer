@@ -534,6 +534,12 @@ HLS 分段存於暫存目錄，正常停止時會清理。預設使用系統暫�
 python3 server.py --debug
 ```
 
+來源中斷（例如 MPEG-TS demuxer I/O error、網路逾時或資料損壞）優先沿用現有轉碼模式重連，連續最多重試兩次，穩定運行 60 秒後重置重試額度。只有具備解碼、編碼或 GPU 濾鏡故障證據時才走硬體回退；重試保持原有 HLS token、工作階段及不重複的分段編號，並標記 discontinuity。
+
+達到 `max-streams` 時立即回收已到期的租約；若有租約即將到期，播放清單最多等待 8 秒（不持有管線鎖），仍滿載則回應 503。此策略不提前踢除有效 Web 或匿名 HLS 觀眾，不變更原有閒置逾時。
+
+DEBUG 額外記錄 `source_retry`、`source_retry_exhausted`、`capacity_wait`、`capacity_admitted`、`http_rejected`（含原因）與每 30 秒的 `stream_resources`。資源遙測含 FFmpeg CPU（單核心 100%）、RSS KiB、Linux DRM fdinfo 支援時的各 GPU engine 使用率，以及來源錯誤區間與累計值。無法取得的 GPU 資料顯示 None，不當作零；CC/PES 統計僅基於 FFmpeg 已回報的診斷，不額外擷取或解析上游封包。
+
 正常模式則以播放 session 為單位記錄起播、錯誤與結束，不輸出每個 HTTP 請求的完整紀錄。公開分享日誌前，請留意其中可能包含來源 IP、頻道名稱和串流相關資訊。
 
 ## 7. 其他 CLI 選項

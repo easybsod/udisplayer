@@ -49,6 +49,7 @@ class TranscoderTests(unittest.TestCase):
         self.assertEqual(classify_source_event("[davs2] invalid pred mode 33"), "decoder_syntax")
         self.assertEqual(classify_source_event("[mpegts] Packet corrupt (stream = 0, dts=300)"), "corrupt")
         self.assertIsNone(classify_source_event("Frame decoded OK"))
+        self.assertEqual(classify_source_event("[in#0/mpegts] Error during demuxing: Input/output error"), "input_io")
 
     def test_ffmpeg_command_preserves_display_aspect_and_has_single_output(self):
         settings = Settings(ffmpeg="/usr/bin/ffmpeg", encoder_threads=2,
@@ -339,6 +340,8 @@ class TranscoderTests(unittest.TestCase):
                 # the same token and keeping existing HLS segment names unique.
                 if len(processes) < 3:
                     p.returncode = 1
+                    p.stderr = io.StringIO("Failed setup for format vaapi in decoder\n" if len(processes) == 1
+                                           else "h264_vaapi encoding error\n")
                 else:
                     playlist = Path(cmd[-1])
                     playlist.write_text("#EXTM3U\n#EXTINF:2.0,\nsegment_000000999.ts\n")
@@ -367,12 +370,111 @@ class TranscoderTests(unittest.TestCase):
                     with manager.lock:
                         stream = manager._ensure_locked(1)
                         stream.errors.append("HTTP error 503 Service Unavailable")
-                        self.assertFalse(manager._recover_locked(1, stream, "exit"))
+                        self.assertTrue(manager._recover_locked(1, stream, "exit"))
                         self.assertEqual(stream.backend_index, 0)
+                        self.assertEqual(stream.source_retries, 1)
                         stream.errors.clear()
                         stream.errors.append("Failed to initialise VAAPI hardware device")
                         self.assertTrue(manager._recover_locked(1, stream, "exit"))
                         self.assertEqual(stream.backend_index, 1)
+                finally:
+                    manager.close()
+
+    def test_input_failure_and_corrupt_frame_retry_same_backend_with_budget(self):
+        for backend_flags in (True, False):
+            with self.subTest(hardware=backend_flags), tempfile.TemporaryDirectory() as tmp:
+                settings = Settings(ffmpeg="/usr/bin/ffmpeg", cache_dir=Path(tmp),
+                                    hw_render="/dev/dri/renderD128" if backend_flags else None,
+                                    hw_decode=backend_flags, hw_encode=backend_flags)
+                with patch("udisplayer.transcoder.subprocess.Popen", side_effect=lambda *_a, **_k: FakeProcess()) as spawn:
+                    manager = StreamManager(settings, (self.channel,))
+                    try:
+                        with manager.lock:
+                            stream = manager._ensure_locked(1, "abcdef")
+                            token = stream.token
+                            start = stream.start_number
+                            stream.errors.extend(("[in#0/mpegts] Error during demuxing: Input/output error",
+                                                  "[vost#0:0/h264_vaapi] Could not open encoder before EOF"))
+                            self.assertTrue(manager._recover_locked(1, stream, "exit"))
+                            self.assertEqual(stream.backend_index, 0)
+                            self.assertEqual(stream.token, token)
+                            self.assertIn("abcdef", stream.sessions)
+                            self.assertGreater(stream.start_number, start)
+                            self.assertIn("discont_start", " ".join(spawn.call_args.args[0]))
+                            stream.errors.append("[dec:h264] corrupt decoded frame")
+                            self.assertTrue(manager._recover_locked(1, stream, "exit"))
+                            self.assertEqual(stream.backend_index, 0)
+                            self.assertFalse(manager._recover_locked(1, stream, "exit"))
+                            self.assertEqual(spawn.call_count, 3)
+                            self.assertFalse(stream.decode_failed)
+                            self.assertFalse(stream.encode_failed)
+                    finally:
+                        manager.close()
+
+    def test_capacity_wait_reaps_expired_lease_without_evicting_active_viewer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(ffmpeg="/usr/bin/ffmpeg", cache_dir=Path(tmp),
+                                max_streams=1, idle_timeout=20)
+            second = Channel(2, "Second", "http://127.0.0.1/live2")
+            def spawn(cmd, **kwargs):
+                Path(cmd[-1]).write_text("#EXTM3U\n#EXTINF:2.0,\nsegment_1.ts\n")
+                return FakeProcess()
+            with patch("udisplayer.transcoder.subprocess.Popen", side_effect=spawn):
+                manager = StreamManager(settings, (self.channel, second))
+                try:
+                    with manager.lock:
+                        stream = manager._ensure_locked(1)
+                        stream.last_request = stream.anonymous_last_request = time.monotonic() - 19.8
+                    manager.playlist(2)
+                    self.assertNotIn(1, manager.streams)
+                    self.assertIn(2, manager.streams)
+                    with self.assertRaises(StreamError) as exc:
+                        manager.playlist(1)
+                    self.assertEqual(exc.exception.reason, "stream_capacity")
+                    self.assertIn(2, manager.streams)
+                finally:
+                    manager.close()
+
+    def test_segment_read_recovers_dead_process_without_discarding_existing_segment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(ffmpeg="/usr/bin/ffmpeg", cache_dir=Path(tmp))
+            with patch("udisplayer.transcoder.subprocess.Popen", side_effect=lambda *_a, **_k: FakeProcess()):
+                manager = StreamManager(settings, (self.channel,))
+                try:
+                    with manager.lock:
+                        stream = manager._ensure_locked(1)
+                        (stream.directory / "segment_1.ts").write_bytes(b"segment")
+                        stream.process.returncode = 1
+                        stream.errors.append("[in#0/mpegts] Error during demuxing: Input/output error")
+                        with manager.open_resource(1, stream.token, "segment_1.ts") as segment:
+                            self.assertEqual(segment.read(), b"segment")
+                        self.assertIs(manager.streams[1], stream)
+                        self.assertEqual(stream.source_retries, 1)
+                        self.assertIsNone(stream.process.poll())
+                finally:
+                    manager.close()
+
+    def test_old_generation_cleanup_keeps_current_and_recent_segments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(ffmpeg="/usr/bin/ffmpeg", cache_dir=Path(tmp))
+            with patch("udisplayer.transcoder.subprocess.Popen", side_effect=lambda *_a, **_k: FakeProcess()):
+                manager = StreamManager(settings, (self.channel,))
+                try:
+                    with manager.lock:
+                        stream = manager._ensure_locked(1)
+                        old = stream.directory / "segment_1.ts"
+                        current = stream.directory / "segment_2.ts"
+                        recent = stream.directory / "segment_3.ts"
+                        for path in (old, current, recent):
+                            path.write_bytes(b"test")
+                        for path in (old, current):
+                            os.utime(path, (time.time() - 90, time.time() - 90))
+                        stream.ready_after = time.time() - 1
+                        (stream.directory / "index.m3u8").write_text("#EXTM3U\n#EXTINF:2.0,\nsegment_2.ts\n")
+                        manager._prune_old_segments_locked(stream, time.monotonic())
+                        self.assertFalse(old.exists())
+                        self.assertTrue(current.exists())
+                        self.assertTrue(recent.exists())
                 finally:
                     manager.close()
 
@@ -407,7 +509,7 @@ class TranscoderTests(unittest.TestCase):
                 try:
                     with manager.lock:
                         stream = manager._ensure_locked(1)
-                        stream.errors.append("Failed setup for format vaapi in decoder")
+                        stream.errors.extend(("[mpegts] Packet corrupt", "Failed setup for format vaapi in decoder"))
                         self.assertTrue(manager._recover_locked(1, stream, "exit"))
                         self.assertEqual(stream.backends[stream.backend_index], SW_DECODE_HW_ENCODE)
                         self.assertTrue(stream.decode_failed)

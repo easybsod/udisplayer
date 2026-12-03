@@ -299,6 +299,7 @@ class AppServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
+            LOG.debug("http_rejected status=503 reason=http_worker_capacity")
             try:
                 request.settimeout(1)
                 request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n"
@@ -409,6 +410,10 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
             self.close_connection = True
         except StreamError as exc:
+            if exc.status == 503 or exc.reason == "segment_missing":
+                match = re.search(r"/hls/(\d+)/", self.path)
+                LOG.debug("http_rejected status=%s reason=%s channel=%s",
+                          exc.status, exc.reason, match.group(1) if match else "-")
             if exc.status == 404:
                 self.not_found()
             else:
