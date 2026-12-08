@@ -268,7 +268,7 @@ class Stream:
     resource_at: float = 0.0
     resource_sample: dict | None = None
     source_reported: Counter = field(default_factory=Counter)
-    old_segments_checked: float = 0.0
+    old_segments_checked: float | None = None
 
 
 class StreamManager:
@@ -406,7 +406,10 @@ class StreamManager:
         # FFmpeg only deletes segments it knows about. After a restart, retain
         # old-generation segments for at least the normal 60-second file
         # window, then remove orphan files not listed in the fresh playlist.
-        if not stream.ready_after or now - stream.old_segments_checked < 30:
+        # An unset timestamp must not delay the first check after boot;
+        # zero is also a valid monotonic timestamp for a completed check.
+        if not stream.ready_after or (stream.old_segments_checked is not None
+                                      and now - stream.old_segments_checked < 30):
             return
         stream.old_segments_checked = now
         if not self._ready(stream):

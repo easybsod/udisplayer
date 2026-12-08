@@ -455,28 +455,54 @@ class TranscoderTests(unittest.TestCase):
                     manager.close()
 
     def test_old_generation_cleanup_keeps_current_and_recent_segments(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            settings = Settings(ffmpeg="/usr/bin/ffmpeg", cache_dir=Path(tmp))
-            with patch("udisplayer.transcoder.subprocess.Popen", side_effect=lambda *_a, **_k: FakeProcess()):
-                manager = StreamManager(settings, (self.channel,))
-                try:
-                    with manager.lock:
-                        stream = manager._ensure_locked(1)
-                        old = stream.directory / "segment_1.ts"
-                        current = stream.directory / "segment_2.ts"
-                        recent = stream.directory / "segment_3.ts"
-                        for path in (old, current, recent):
-                            path.write_bytes(b"test")
-                        for path in (old, current):
-                            os.utime(path, (time.time() - 90, time.time() - 90))
-                        stream.ready_after = time.time() - 1
-                        (stream.directory / "index.m3u8").write_text("#EXTM3U\n#EXTINF:2.0,\nsegment_2.ts\n")
-                        manager._prune_old_segments_locked(stream, time.monotonic())
-                        self.assertFalse(old.exists())
-                        self.assertTrue(current.exists())
-                        self.assertTrue(recent.exists())
-                finally:
-                    manager.close()
+        for now in (0.0, 5.0, 29.0, 30.0, 35.0):
+            with self.subTest(now=now), tempfile.TemporaryDirectory() as tmp:
+                settings = Settings(ffmpeg="/usr/bin/ffmpeg", cache_dir=Path(tmp))
+                with patch("udisplayer.transcoder.subprocess.Popen", side_effect=lambda *_a, **_k: FakeProcess()):
+                    manager = StreamManager(settings, (self.channel,))
+                    try:
+                        with manager.lock:
+                            stream = manager._ensure_locked(1)
+                            old = stream.directory / "segment_1.ts"
+                            current = stream.directory / "segment_2.ts"
+                            recent = stream.directory / "segment_3.ts"
+                            for path in (old, current, recent):
+                                path.write_bytes(b"test")
+                            for path in (old, current):
+                                os.utime(path, (time.time() - 90, time.time() - 90))
+                            stream.ready_after = time.time() - 1
+                            (stream.directory / "index.m3u8").write_text("#EXTM3U\n#EXTINF:2.0,\nsegment_2.ts\n")
+                            manager._prune_old_segments_locked(stream, now)
+                            self.assertFalse(old.exists())
+                            self.assertTrue(current.exists())
+                            self.assertTrue(recent.exists())
+                    finally:
+                        manager.close()
+
+    def test_old_generation_cleanup_throttles_only_after_first_check(self):
+        for first_check in (0.0, 5.0):
+            with self.subTest(first_check=first_check), tempfile.TemporaryDirectory() as tmp:
+                settings = Settings(ffmpeg="/usr/bin/ffmpeg", cache_dir=Path(tmp))
+                with patch("udisplayer.transcoder.subprocess.Popen", side_effect=lambda *_a, **_k: FakeProcess()):
+                    manager = StreamManager(settings, (self.channel,))
+                    try:
+                        with manager.lock:
+                            stream = manager._ensure_locked(1)
+                            stream.ready_after = time.time() - 1
+                            (stream.directory / "index.m3u8").write_text("#EXTM3U\n#EXTINF:2.0,\nsegment_2.ts\n")
+                            manager._prune_old_segments_locked(stream, first_check)
+                            self.assertEqual(stream.old_segments_checked, first_check)
+                            old = stream.directory / "segment_1.ts"
+                            old.write_bytes(b"test")
+                            os.utime(old, (time.time() - 90, time.time() - 90))
+                            manager._prune_old_segments_locked(stream, first_check + 29.999)
+                            self.assertTrue(old.exists())
+                            self.assertEqual(stream.old_segments_checked, first_check)
+                            manager._prune_old_segments_locked(stream, first_check + 30)
+                            self.assertFalse(old.exists())
+                            self.assertEqual(stream.old_segments_checked, first_check + 30)
+                    finally:
+                        manager.close()
 
     def test_encoder_error_preserves_hardware_decoder(self):
         with tempfile.TemporaryDirectory() as tmp:
