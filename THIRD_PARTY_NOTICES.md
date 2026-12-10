@@ -19,22 +19,20 @@
 ## AVS codec sources and copyright notices
 
 The udisplayer player invokes an independently installed FFmpeg executable.
-The repository contains **udisplayer's own differential patches**, scripts
+The repository contains **udisplayer's own davs2 differential patch**, scripts
 and documentation under `tools/avs/`; it does **not** bundle FFmpeg,
-davs2, x264, the third-party davs2 AVX2 patches or the libcavs model table.
+davs2, x264, or the third-party davs2 AVX2 patches.
 
-The patches modify upstream code and retain the corresponding upstream
-copyright obligations. They are **not** relicensed by the top-level MIT
+The davs2 patch modifies upstream code and retains the corresponding upstream
+copyright obligations. It is **not** relicensed by the top-level MIT
 license, which applies to udisplayer's own original code.
 
-- **FFmpeg contributors**: the AVS+ patch changes FFmpeg `libavcodec/cavs.c`,
-  `cavs.h` and `cavsdec.c`, whose upstream headers state
-  LGPL-2.1-or-later. Upstream: https://github.com/FFmpeg/FFmpeg ;
-  legal guidance: https://ffmpeg.org/legal.html
-- **libcavs contributors**: Copyright (c) 2026 libcavs contributors.
-  AVS+ adaptive-weighted-quantization matrix reference, BSD-3-Clause,
-  retrieved at build time from its pinned source revision;
-  source: https://github.com/xeonliu/libcavs
+- **FFmpeg contributors**: the build uses unmodified upstream FFmpeg,
+  which includes native AVS+ adaptive weighted quantization. Upstream:
+  https://github.com/FFmpeg/FFmpeg ; legal guidance: https://ffmpeg.org/legal.html
+- **libcavs contributors**: earlier versions used a BSD-3-Clause AVS+
+  weighting matrix reference (Copyright (c) 2026 libcavs contributors,
+  https://github.com/xeonliu/libcavs). Current builds do not download or use it.
 - **VCL/NELVT, Peking University, and davs2 contributors**:
   upstream davs2 C/C++ source headers state GPL-2.0-or-later;
   sources: https://github.com/pkuvcl/davs2 and

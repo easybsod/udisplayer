@@ -10,7 +10,7 @@
 
 | 原始來源 | 解碼路徑 | 最終輸出 |
 |---|---|---|
-| AVS／AVS+（AVS1-P16、AWQ） | FFmpeg `cavs`、AWQ Patch、`cavsvideo` parser | H.264/AAC HLS |
+| AVS／AVS+（AVS1-P16、AWQ） | 固定版本的上游 FFmpeg 原生 `cavs`、`cavsvideo` parser；不需補丁 | H.264/AAC HLS |
 | AVS2 Main10（4K／50fps／10-bit） | 經修補的 **10-bit libdavs2 CPU 軟解** | H.264 1080p25/AAC HLS |
 | H.264 輸出 | 有支援 GPU 時 VA-API 硬編，否則 `libx264` 軟編 | 瀏覽器不需原生 AVS 解碼 |
 
@@ -61,7 +61,7 @@ export AVS_BUILD="$HOME/.cache/udisplayer-avs-build"
 mkdir -p "$AVS_BUILD"
 ```
 
-`manifests/sources.env` 固定 FFmpeg、davs2、x264、libcavs、nilaoda 上游 commit；`manifests/patches.sha256` 僅包含我們的差異 Patch，另以 `manifests/davs2-upstream-patches.sha256` 驗證**使用者建置時從第三方倉庫下載**的 `0001`、`0012`、`0013` 原始補丁。AVS+ AWQ 模型表也從固定版本的 `libcavs` 取回，在本地生成，不存入本 Repository。腳本拒絕覆寫已存在的原始碼樹，重建請換一個工作目錄。
+`manifests/sources.env` 固定 FFmpeg、davs2、x264、nilaoda 上游 commit。FFmpeg pin 包含上游 [AVS+ AWQ](https://github.com/FFmpeg/FFmpeg/commit/6e894a0390) 與 [AWQ index/model 3 相容性修正](https://github.com/FFmpeg/FFmpeg/commit/b26a28e9f1)；原版 FFmpeg 9.1 尚未納入 AVS+。只有 `libdavs2` 建置會使用 `manifests/patches.sha256` 驗證本專案補丁，並以 `manifests/davs2-upstream-patches.sha256` 驗證從第三方下載的 `0001`、`0012`、`0013`。腳本拒絕覆寫已存在的原始碼樹，重建請換用新的工作目錄。
 
 若 `pkg-config --exists x264` 不成立，先執行**選用**的固定 SHA、PIC 靜態 x264 編譯：
 
@@ -81,9 +81,9 @@ pkg-config --modversion davs2
 
 這會編譯帶 PIC 的靜態 libdavs2，並測試跳幀狀態與 SIMD／SAO。`DAVS2_X86_V3=1` 只供完全支援 x86-64-v3 CPU 的明確實驗，**不是預設，也不推薦為小幅加速犧牲舊 CPU 相容性**。
 
-## 4. 建置 FFmpeg：包含 AVS+ AWQ 與 AVS2 Main10
+## 4. 建置 FFmpeg：原生 AVS+ AWQ，選用 AVS2 Main10
 
-**以下二選一**，不要在同一工作目錄重複建置。
+只需要 AVS／AVS+ 時，可略過 libdavs2 建置，並從下方命令移除 `WITH_LIBDAVS2=1`。兩種管線都使用同一份未打補丁的上游 FFmpeg。以下二選一，不要在同一工作目錄重複建置。
 
 需要 Linux VA-API H.264 硬編的 GPU 主機：
 
@@ -101,13 +101,20 @@ WITH_LIBDAVS2=1 JOBS=4 \
 export FFMPEG_AVS="$AVS_BUILD/ffmpeg-cpu/ffmpeg-src/ffmpeg"
 ```
 
-建置腳本會自動套用我們的 AWQ Patch，並明確啟用 `--enable-gpl`、`--enable-version3`、`--enable-libx264`、`--enable-gnutls`、`--enable-parser=cavsvideo`、`--enable-libdavs2`。AVS2 先套用原作者的三份 Patch，然後才套用 udisplayer 下游補丁；只下載到使用者的隔離建置目錄。指定 `WITH_VAAPI=1` 時會檢查 libva、libva-drm、libdrm 開發檔並要求 VA-API，避免本來要硬編卻因依賴缺失而被默默停用。**不使用 `--enable-nonfree`。** GPLv3 版本旗標不能替使用者取得第三方未授予的權利。
+建置腳本明確啟用 `--enable-gpl`、`--enable-version3`、`--enable-libx264`、`--enable-gnutls`、`--enable-parser=cavsvideo`，不修改 FFmpeg 原始碼。指定 `WITH_LIBDAVS2=1` 才會以 `--enable-libdavs2` 連結事先建好的 10-bit 解碼器。指定 `WITH_VAAPI=1` 時會檢查 libva、libva-drm、libdrm 開發檔並要求 VA-API，避免本來要硬編卻因依賴缺失而被默默停用。**不使用 `--enable-nonfree`。** GPLv3 版本旗標不能替使用者取得第三方未授予的權利。
 
 產出在 `$AVS_BUILD/ffmpeg/ffmpeg-src/`（CPU-only 版本則是 `ffmpeg-cpu/ffmpeg-src/`），包括 `ffmpeg`、`ffprobe`。建置完成後會自動呼叫 [verify_ffmpeg.py](../scripts/verify_ffmpeg.py) 做與播放器相同的 FFmpeg 能力檢查，避免只驗證了版本、卻缺少 HTTPS、AAC、x264、HLS muxer 或 `split` 等必要濾鏡。
 
-## 5. 驗證 Main10 解碼及可選的 GPU 硬編
+## 5. 驗證 AVS+、選用的 Main10 解碼及 GPU 硬編
 
-以下仍在 `tools/avs/` 工作目錄內：
+原生 AVS+ 建置可使用 FFmpeg 的 [FATE 測試素材](https://fate-suite.ffmpeg.org/cavs/) 核對畫面。將 `avsplus-1080i-testcard.ts`、`avsplus-user-data.ts`、`avsplus-awq-qp-clip.ts` 放到測試樣本目錄的 `cavs/` 子目錄，再執行：
+
+```bash
+make -C "$(dirname "$FFMPEG_AVS")" SAMPLES=/path/to/fate-suite \
+  fate-cavs-avsplus fate-cavs-avsplus-user-data fate-cavs-avsplus-awq
+```
+
+以下能力檢查仍在 `tools/avs/` 執行。若未建置 AVS2，請省略 `--require-avs2`，並跳過本節的 Main10 樣本驗證：
 
 ```bash
 # 先檢查 udisplayer 的所有 FFmpeg 基本需求，另要求 AVS2

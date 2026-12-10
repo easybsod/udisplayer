@@ -1,17 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: 2026 udisplayer contributors
 # SPDX-License-Identifier: MIT
-# Build an isolated FFmpeg with AVS1-P16 AWQ support; never deploy automatically.
+# Build an isolated, unpatched FFmpeg with native AVS1-P16 AWQ.
 set -euo pipefail
 
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=../manifests/sources.env
 source "$PROJECT_ROOT/manifests/sources.env"
-# Reject accidental patch modifications without a corresponding manifest update.
-(cd "$PROJECT_ROOT" && sha256sum --check manifests/patches.sha256 --status) || {
-    echo "Patch checksum mismatch: verify changes and update manifests/patches.sha256" >&2
-    exit 1
-}
 WORK_DIR="${1:-${HOME}/.cache/udisplayer-ffmpeg-avs}"
 JOBS="${JOBS:-4}"
 
@@ -48,18 +43,7 @@ git init -q "$WORK_DIR/ffmpeg-src"
 git -C "$WORK_DIR/ffmpeg-src" remote add origin "$FFMPEG_URL"
 git -C "$WORK_DIR/ffmpeg-src" fetch -q --depth=1 origin "$FFMPEG_COMMIT"
 git -C "$WORK_DIR/ffmpeg-src" checkout -q --detach FETCH_HEAD
-git init -q "$WORK_DIR/libcavs-src"
-git -C "$WORK_DIR/libcavs-src" remote add origin "$LIBCAVS_URL"
-git -C "$WORK_DIR/libcavs-src" fetch -q --depth=1 origin "$LIBCAVS_COMMIT"
-git -C "$WORK_DIR/libcavs-src" checkout -q --detach FETCH_HEAD
 cd "$WORK_DIR/ffmpeg-src"
-git apply --check "$PROJECT_ROOT/patches/ffmpeg/avsplus-awq.patch"
-git apply "$PROJECT_ROOT/patches/ffmpeg/avsplus-awq.patch"
-# Generate the AVS+ AWQ model selectors from the upstream BSD-3-Clause
-# reference at build time; do not vendor their code/tables in this repo.
-python3 "$PROJECT_ROOT/scripts/extract_awq_models.py" \
-    "$WORK_DIR/libcavs-src/src/codec/broadcast_quant.c" \
-    "$WORK_DIR/ffmpeg-src/libavcodec/cavs_awq_models.inc"
 
 extra=()
 if [ "${WITH_LIBDAVS2:-0}" = 1 ]; then

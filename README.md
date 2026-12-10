@@ -41,7 +41,7 @@ udisplayer 是一個自架的 IPTV Web 播放器。它從 **udpxy 或其他 HTTP
 
 **Linux 單檔版不包含 FFmpeg**，但已包含 Python 執行環境和前端檔案。macOS 目前沒有預先建置的發行版，請依下方 macOS 指引從原始碼啟動。
 
-> **AVS+／AVS2 軟體解碼：** 本專案提供對應的 FFmpeg／libdavs2 差異 Patch、固定版本建置腳本和使用指南，支援以 CPU 解碼 AVS、AVS+ AWQ 以及 AVS2 Main10，再輸出 H.264/AAC HLS。AVS 系列解碼目前依賴 CPU，即使啟用 VA-API 也不代表 AVS 硬體解碼；4K50 對主機效能要求高。詳見 [AVS 播放指南](docs/avs.md)、[Linux 解碼器建置指南](tools/avs/docs/BUILD-LINUX.md) 與 [第三方授權聲明](THIRD_PARTY_NOTICES.md)。不隨播放器打包 FFmpeg 二進位檔。
+> **AVS+／AVS2 軟體解碼：** 本專案提供固定版本建置腳本和使用指南。新版上游 FFmpeg 原生解碼 AVS+（含 AWQ），不必套補丁；AVS2 Main10 仍需另建 10-bit `libdavs2`。兩者都由 CPU 解碼，再輸出 H.264/AAC HLS；VA-API 可加速 H.264 編碼，但不會加速 AVS 解碼。4K50 對主機效能要求高。詳見 [AVS 播放指南](docs/avs.md)、[Linux 解碼器建置指南](tools/avs/docs/BUILD-LINUX.md) 與 [第三方授權聲明](THIRD_PARTY_NOTICES.md)。不隨播放器打包 FFmpeg 二進位檔。
 
 從原始碼執行時，建議使用 **Python 3.12**（目前專案的測試環境）。服務核心不需要另外 `pip install` 套件；前端會在首次部署時下載固定版本的 hls.js 並製成 `index.html`。需要下載資料，**啟動後播放則不依賴第三方前端 CDN**。
 
@@ -507,7 +507,7 @@ python3 server.py --ffmpeg /完整路徑/ffmpeg
 
 **AVS+／AVS2 頻道無法解碼，或 4K AVS2 CPU 過載**
 
-這和一般 H.264／H.265 頻道的解碼支援不同。要使用含 AWQ 的 AVS+ 或 10-bit 的 AVS2，可能需要獨立建置的客製化 FFmpeg；`udisplayer` 不會自動替你補上。請依 [AVS 節目播放指南](docs/avs.md) 檢查建置、`cavs`／`libdavs2`、實際解碼樣本、CPU 執行緒、實驗性跳幀開關與授權限制，避免直接修改正式系統 FFmpeg。
+這和一般 H.264／H.265 頻道的解碼支援不同。AVS+（含 AWQ）須使用已納入這項功能的上游 FFmpeg（原版 9.1 尚未納入）；AVS2 Main10 則仍需要編入 10-bit `libdavs2`。`udisplayer` 不會自動安裝解碼器。請依 [AVS 節目播放指南](docs/avs.md) 檢查建置、`cavs`／`libdavs2`、實際解碼樣本、CPU 執行緒、實驗性跳幀開關與授權限制，避免直接修改正式系統 FFmpeg。
 
 **提示找不到 `index.html` 或 `vendor/lock.json`**
 
@@ -588,7 +588,7 @@ INI 僅支援平面 `key = value`（不支援區段、引號、插值及 include
 
 未指定 `--encoder-threads` 與 `--decoder-threads` 時，啟動時會自動採用行程可使用的**邏輯 CPU 數量**（Linux 優先依 CPU affinity 判斷；無法取得時使用 `os.cpu_count()`，最少為 1）。例如可用 4 顆邏輯 CPU 時，兩者預設皆為 4；明確指定的數值仍優先。CLI 的 `--decoder-threads` 是全服務預設；個別頻道可在 `channels.json` 加入 `"decoder_threads": 4`（合法值 1～16）覆蓋全域值。每個不同頻道的 FFmpeg 各自使用執行緒數，且同一個頻道的解碼與軟編可能同時執行，**自動採用 CPU 數量並非保證即時效能**；多頻道或 CPU 繁忙時，可手動降低執行緒數。使用 VA-API 硬體編碼時，`--encoder-threads` 不直接控制硬體編碼器。
 
-**AVS／AVS+／AVS2 支援：** udisplayer **不包含完整 FFmpeg／libdavs2 原始碼或二進位檔**，只呼叫使用者自行安裝的外部 FFmpeg CLI。專案提供自己的 AWQ／AVS2 差異修補、固定上游版本的建置腳本與驗證測試，集中於 **[`tools/avs/`](tools/avs/README.md)**。使用者執行建置腳本時才會從第三方原作者的 Git 倉庫取得其 Patch 與參考資料，並先核對 SHA-256；原始第三方 AVX2 修補不會存放於本專案。詳見 [AVS 外部媒體堆疊](docs/avs.md) 與 [第三方授權聲明](THIRD_PARTY_NOTICES.md)。實驗性 AVS2 跳幀功能預設關閉。
+**AVS／AVS+／AVS2 支援：** udisplayer **不包含完整 FFmpeg／libdavs2 原始碼或二進位檔**，只呼叫使用者自行安裝的外部 FFmpeg CLI。固定上游版本的建置腳本、AVS2 差異修補與驗證測試集中於 **[`tools/avs/`](tools/avs/README.md)**。FFmpeg 原樣建置，AVS+ 不套補丁。選用 AVS2 Main10 時，`libdavs2` 建置腳本才會從原作者的 Git 倉庫取得所需第三方 Patch 並核對 SHA-256；原始第三方 AVX2 修補不存放於本專案。詳見 [AVS 外部媒體堆疊](docs/avs.md) 與 [第三方授權聲明](THIRD_PARTY_NOTICES.md)。實驗性 AVS2 跳幀功能預設關閉。
 
 目前不提供多畫質／ABR。HLS 播放器優先使用 hls.js，必要時才使用瀏覽器原生 HLS。內建 Web 播放器每 5 秒送出獨立心跳（不需開啟 debug），暫停、等待使用者啟播或離開時停止續期；心跳超過 `idle-timeout` 未更新即失效。直接取流以 HLS 播放清單或分段請求維持活躍。只要任一觀眾仍活躍，同頻道共用的 FFmpeg 就繼續運行；最後一名 Web 觀眾主動離開時可立即釋放，異常斷線則由統一的閒置期限（預設 20 秒）保底回收。瀏覽器背景休眠可能暫停心跳，恢復時播放器會重新連線。若手動調整閒置期限，應大於 5 秒心跳間隔並保留網路容錯餘量。
 

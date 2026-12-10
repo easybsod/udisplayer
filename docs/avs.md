@@ -11,10 +11,10 @@
 | IPTV 來源 | 目前採用的解碼方式 | 需要什麼 | 驗證程度 |
 | --- | --- | --- | --- |
 | 一般 AVS（舊式／非 AWQ） | FFmpeg 的內建 `cavs` | 可以先試發行版 FFmpeg，必須仍滿足 `udisplayer` 的 H.264／AAC 與 HTTPS 要求 | 依來源而異，不能保證每條碼流都相容 |
-| **AVS+／AVS1-P16**（部分 1080i25 頻道） | FFmpeg `cavs` 加上 AWQ 修補、`cavsvideo` 解析器 | `tools/avs/` 的 FFmpeg Patch 與建置腳本 | 需以完整場畫面與音訊自行驗證 |
+| **AVS+／AVS1-P16**（部分 1080i25 頻道） | 上游 FFmpeg 原生 `cavs`（含 AWQ）、`cavsvideo` 解析器 | 使用 `tools/avs/` 固定的上游版本，不需補丁；原版 FFmpeg 9.1 尚未支援 | 需以完整場畫面與音訊自行驗證 |
 | **AVS2 Main10／4K50** | 客製化 **10-bit `libdavs2`**，由 FFmpeg `libdavs2` 解碼器呼叫 | 先建置 `libdavs2`，再讓客製版 FFmpeg 啟用 `--enable-libdavs2` | CPU 需求高，**不保證即時播放** |
 
-這三者不是相同 codec；**只補 AVS+ AWQ，無法讓 FFmpeg 自動支援 AVS2 10-bit**。也不要把 AVS2 的 4K 解碼誤認為 H.264 硬體解碼：即使電腦具備 H.264 硬體編碼，AVS2 來源仍可能必須由 CPU 解碼。
+這三者不是相同 codec；**原生 AVS+ AWQ 並不提供 AVS2 10-bit 解碼**。也不要把 AVS2 的 4K 解碼誤認為 H.264 硬體解碼：即使電腦具備 H.264 硬體編碼，AVS2 來源仍可能必須由 CPU 解碼。
 
 ## 2. 原始碼與建置工具位置
 
@@ -27,7 +27,6 @@ udisplayer/
 ├── udisplayer/                     # Python/Web/HLS，僅呼叫外部 FFmpeg
 └── tools/avs/
     ├── README.md                   # AVS 功能與建置入口
-    ├── patches/ffmpeg/avsplus-awq.patch
     ├── patches/davs2/main10-udisplayer.patch # udisplayer 下游修改
     ├── manifests/sources.env       # 鎖定上游 SHA
     ├── manifests/patches.sha256    # 我們的 Patch 完整性驗證
@@ -37,9 +36,9 @@ udisplayer/
     └── docs/BUILD-LINUX.md        # Linux 建置與使用指南
 ```
 
-**主程式不內嵌 FFmpeg / libdavs2 完整原始碼、二進位檔或動態連結 FFmpeg 程式庫。** `tools/avs/` 僅存放 udisplayer 自己的差異 Patch 與編譯工具。第三方 Patch／參考表由使用者於建置時從原作者倉庫取得，核對 SHA-256 後在本地組合；不會隨服務執行而自動安裝客製 FFmpeg。即使不用 AVS 修補，`udisplayer` 仍可獨立使用發行版提供的 FFmpeg 播放其他格式。
+**主程式不內嵌 FFmpeg / libdavs2 完整原始碼、二進位檔或動態連結 FFmpeg 程式庫。** `tools/avs/` 僅存放 udisplayer 自己的差異 Patch 與編譯工具。建置 FFmpeg 時只下載固定的上游原始碼，不套補丁。選用 AVS2 Main10 時，`libdavs2` 的第三方 Patch 才會在建置時從原作者倉庫取得、核對 SHA-256 後在本地組合。服務啟動時不會自動安裝 FFmpeg；也可用發行版提供的 FFmpeg 播放該版本支援的格式。
 
-**授權：** 播放器自有程式碼依 MIT 授權；FFmpeg／davs2 衍生 Patch 依其原始碼和第三方部分各自的 LGPL／GPL／BSD 條款提供，請參閱 [第三方授權聲明](../THIRD_PARTY_NOTICES.md) 與 [授權全文](../LICENSES/)。
+**授權：** 播放器自有程式碼依 MIT 授權；外部 FFmpeg／davs2 及 davs2 衍生 Patch 適用其各自的上游與第三方授權，請參閱 [第三方授權聲明](../THIRD_PARTY_NOTICES.md) 與 [授權全文](../LICENSES/)。
 
 ## 3. 在 Linux x86-64 上隔離建置 AVS FFmpeg
 
@@ -64,7 +63,7 @@ pkg-config --modversion x264
 pkg-config --modversion gnutls
 ```
 
-`check-local.sh` 檢查資料夾、腳本及我們的 Patch 完整性，但不取代使用者對第三方授權的查核。兩個建置腳本會從原作者倉庫取得固定上游 commit（包含第三方 AVS2 Patch／AVS+ 參考表）、驗證 SHA-256、按順序套用修補，並在**指定的工作目錄**編譯，不會安裝到 `/usr/bin`，也不會重啟服務。工作目錄如果已有相同的原始碼目錄會拒絕覆寫，請使用新的測試路徑。
+`check-local.sh` 檢查資料夾、腳本及我們的 Patch 完整性，但不取代使用者對第三方授權的查核。建置腳本會從原作者倉庫取得固定上游 commit，並在**指定的工作目錄**編譯；只有選用的 `libdavs2` 建置會核對 Patch 的 SHA-256 並依序套用。腳本不會安裝到 `/usr/bin` 或重啟服務。工作目錄如果已有相同的原始碼目錄會拒絕覆寫，請使用新的測試路徑。
 
 ### A. 只需要 AVS+（1080i 等）
 
@@ -72,7 +71,7 @@ pkg-config --modversion gnutls
 JOBS=4 ./scripts/build-ffmpeg.sh /tmp/udisplayer-avs-ffmpeg
 ```
 
-這會使用固定版本 FFmpeg、AVS+ AWQ Patch、`cavsvideo` parser、`libx264`、AAC 與 GnuTLS／HTTPS；**不會**自動編入 10-bit AVS2。編譯後外部執行檔位置是：
+這會原樣編譯固定的上游 FFmpeg，使用原生 AVS+ AWQ、`cavsvideo` parser、`libx264`、AAC 與 GnuTLS／HTTPS；**不會**自動編入 10-bit AVS2。編譯後外部執行檔位置是：
 
 ```text
 /tmp/udisplayer-avs-ffmpeg/ffmpeg-src/ffmpeg
@@ -224,7 +223,7 @@ UDISPLAYER_AVS2_SKIP_NONREF=1 python3 server.py \
 | `WITH_LIBDAVS2=1 requires libdavs2 development files` | 先完成 davs2 建置並匯出其 `install/lib/pkgconfig`；確認 `pkg-config --modversion davs2` 成功 |
 | `FFmpeg 缺少必要能力` | 使用第 4 節 `validate_ffmpeg()` 檢查，避免啟動時不小心使用 PATH 中另一份 FFmpeg |
 | `Un-supported bit-depth 10` 或沒有 `libdavs2` | 仍使用 8-bit davs2 或 FFmpeg 沒有編入 Main10 函式庫；僅 `ffprobe` 識別到 AVS2 並不足夠 |
-| AVS+ 顯示 `AEC picture without a slice header` | 確認 FFmpeg 使用 AWQ Patch、`cavsvideo` parser，來源是否從場畫面中途／PES 邊界加入；比較完整錄製檔 |
+| AVS+ 顯示 `AEC picture without a slice header` | 確認 FFmpeg 版本包含原生 AVS+ AWQ 並啟用 `cavsvideo` parser，檢查是否從場畫面中途／PES 邊界加入；比較完整錄製檔 |
 | `PES packet size mismatch`、`Packet corrupt` | 可能是錄製檔尾端截斷或上游丟包；應使用完整 GOP 重測，不要直接當作解碼器演算法錯誤 |
 | 來源正常但一直顯示載入中 | 檢查來源是否有音訊、第一段 HLS 是否產生、`--debug` 日誌及 `--ffmpeg` 實際路徑 |
 | AVS2 4K50 CPU 長期滿載、延遲持續累積 | 目前普通 4 vCPU 尚不保證即時處理。先限制同時轉流數，測試 `decoder_threads` 2／4，注意 x264 編碼及縮放也消耗 CPU；增加執行緒不代表必定更快 |
@@ -232,7 +231,7 @@ UDISPLAYER_AVS2_SKIP_NONREF=1 python3 server.py \
 
 ## 7. 授權、散布與正式部署邊界
 
-- `udisplayer` 不包含完整 FFmpeg、libdavs2、x264 上游原始碼或二進位檔，也不與 libav* 程式庫連結；透過獨立 FFmpeg CLI／子行程轉碼。**差異 Patch 不因位於 MIT 專案中就改採 MIT 授權**；請保留 FFmpeg／davs2 原始碼及第三方修改的授權聲明。
+- `udisplayer` 不包含完整 FFmpeg、libdavs2、x264 上游原始碼或二進位檔，也不與 libav* 程式庫連結；透過獨立 FFmpeg CLI／子行程轉碼。**davs2 差異 Patch 不因位於 MIT 專案中就改採 MIT 授權**；請保留 FFmpeg／davs2 原始碼及第三方修改的授權聲明。
 - FFmpeg 建置啟用 `--enable-gpl --enable-version3`、libx264 和 GnuTLS，不使用 `--enable-nonfree`。若再散布客製 FFmpeg 二進位，須依實際適用的條款提供完整對應源碼、修改、建置資訊與必要的通知。
 - 解碼器可能涉及另外的影音專利義務；開源授權不會自動提供對節目來源的重傳權。
 - 主專案不會代為安裝客製版 FFmpeg；應使用獨立安裝目錄，保留回退原版 FFmpeg 的路徑，並先測試長時間播放／斷流恢復／不同節目格式。
